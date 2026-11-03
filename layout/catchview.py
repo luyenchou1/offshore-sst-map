@@ -1,4 +1,4 @@
-"""Independent GotOne catch map page (route: /catches).
+"""Independent GotOne catch map page (route: /catch-map, gated; /catches forwards to the GotOne web app).
 
 Reuses the SST app's Leaflet/branding scaffolding but is fully decoupled from
 the SST data path: its own filters (species group, individual species, year),

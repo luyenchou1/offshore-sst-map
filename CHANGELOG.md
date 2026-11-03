@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-11-03 - The catch map is back, at /catch-map
+
+### Changed
+- The gated catch map (every GotOne catch by species, place and season) has an address again: `labs.gotoneapp.com/catch-map`, behind the same `CATCHES_ACCESS_KEY`. It was unreachable from Oct 21, when `/catches` became the forward to the GotOne web app. Still unlisted: no Labs tile, not counted. The key box now reloads the page it's on (it sent you to `/catches`, which now leaves for the web app).
+- The router matches `/catch-map` exactly. It used to open the catch map's gate for any path ending in `/catches` (e.g. `/labs/catches`).
+
+### Data
+- Catch data from the Nov 3, 2026 Firebase export: 27,107 catches from 2009 to Nov 3, 2026 (739 rows dropped: 679 skunks, 54 without valid coordinates, 6 without a time), up from 24,617 through June 30. Data files aren't in git; they're uploaded to the Render disk with `scripts/sync_catches.py --upload`.
+
 ## 2026-10-26 - Labs: Your Catches on catches.gotoneapp.com
 
 ### Changed

@@ -413,11 +413,15 @@ def test_redirects_leave_api_alone():
         assert CLIENT.get("/currents?x=1", headers=old).headers["Location"] == \
             "https://labs.gotoneapp.com/currents?x=1"
         assert CLIENT.get("/striper-recount", headers=new).status_code == 302
-        # the GotOne web app forwards from either host, with or without a slash (the old gated map is gone)
+        # the GotOne web app forwards from either host, with or without a slash (the old gated map is at
+        # /catch-map: served on labs, moved there with its key from the old host)
         for h in (old, new):
             for path in ("/catches", "/catches/", "/Catches"):
                 r = CLIENT.get(path, headers=h)
                 assert r.status_code == 302 and r.headers["Location"] == appmod.EXTERNAL_TOOLS["/catches"], (path, h)
+        assert CLIENT.get("/catch-map?key=k", headers=new).status_code == 200
+        r = CLIENT.get("/catch-map?key=k", headers=old)
+        assert r.status_code == 301 and r.headers["Location"] == "https://labs.gotoneapp.com/catch-map?key=k"
         # ... but never an API, beacon, asset or the stats, on either host, GET or POST
         for h in (old, new):
             for path in ("/api/hit", "/api/event", "/api/feedback"):
@@ -452,6 +456,28 @@ def test_pages_render_with_helpful_control():
             assert '"labs-helpful"' in blob and f'"data-tool": "{t}"' in blob, path
         sst = _json(appmod.build_sst_page())
     assert '"data-labs-event": "step"' in sst and "sst-events-sink" in sst
+
+
+def test_catch_map_gated():
+    """The old catch map is at /catch-map behind CATCHES_ACCESS_KEY (closed on Render without one);
+    /catches is the web app's path and never shows it."""
+    key = appmod.CATCH_ACCESS_KEY
+    os.environ["RENDER"] = "true"
+    try:
+        appmod.CATCH_ACCESS_KEY = None
+        with appmod.server.test_request_context("/", headers={"Host": "labs.gotoneapp.com"}):
+            assert '"catch-key-input"' in _json(appmod.route_page("/catch-map", "?key=anything"))
+            appmod.CATCH_ACCESS_KEY = "k3y"
+            assert '"catch-key-input"' in _json(appmod.route_page("/catch-map", ""))
+            assert '"catch-key-input"' in _json(appmod.route_page("/catch-map", "?key=wrong"))
+            assert '"catch-store"' in _json(appmod.route_page("/catch-map/", "?key=k3y"))
+            assert '"catch-store"' not in _json(appmod.route_page("/catches", "?key=k3y"))
+            assert '"catch-store"' not in _json(appmod.route_page("/labs/catches", "?key=k3y"))
+        assert appmod.update_catch_store(None, None, None, "season", "?key=wrong")[1] == "restricted"
+        assert appmod.update_catch_store(None, None, None, "season", "?key=k3y")[1].endswith("catches shown")
+    finally:
+        os.environ.pop("RENDER", None)
+        appmod.CATCH_ACCESS_KEY = key
 
 
 def test_client_event_names_whitelisted():

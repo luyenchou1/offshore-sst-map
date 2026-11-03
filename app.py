@@ -258,8 +258,8 @@ def labs_href():
 
 # Tools hosted elsewhere, so labs.gotoneapp.com/<name> works like the app's own pages.
 # /catches is the GotOne web app (Oct 21 2026; at catches.gotoneapp.com, its Firebase custom domain,
-# since Oct 26). It replaces the old gated catch map, whose page (build_catch_page, CATCHES_ACCESS_KEY)
-# this forward now shadows; /api/catches/upload is an API and is never redirected.
+# since Oct 26). The old gated catch map it replaced lives on at CATCH_MAP_PATH (since Nov 3 2026);
+# /api/catches/upload is an API and is never redirected.
 EXTERNAL_TOOLS = {"/striper-recount": "https://striperrecount.gotoneapp.com/",
                   "/catches": "https://catches.gotoneapp.com/"}
 
@@ -1337,7 +1337,7 @@ def build_sst_page():
                     ]
                 ),
                 # No public link to the catch map — it's reachable only by
-                # navigating to /catches directly, then entering the access key.
+                # navigating to /catch-map directly, then entering the access key.
                 html.Div(
                     [
                         html.Button("How it works", id="sst-about-open",
@@ -1385,7 +1385,10 @@ def build_sst_page():
     )
 
 
-# ---- /catches access gate (shared-secret link) ----
+# ---- catch map access gate (shared-secret link) ----
+# The gated catch map's page. It was /catches until Oct 21 2026, when /catches
+# became the forward to the GotOne web app (EXTERNAL_TOOLS).
+CATCH_MAP_PATH = "/catch-map"
 # Set CATCHES_ACCESS_KEY (preferred — matches the CATCHES_UPLOAD_TOKEN naming)
 # or CATCH_ACCESS_KEY in production -> the catch map requires ?key=<key>.
 # Unset -> open in local dev, but fail closed on Render. Trimmed so a stray
@@ -1398,7 +1401,7 @@ def _catch_authorized(search):
     """True if the catch map may be shown for this URL query string."""
     if not CATCH_ACCESS_KEY:
         # No key configured: open for local dev, but FAIL CLOSED in production
-        # (Render sets RENDER) so a forgotten env var can't expose /catches.
+        # (Render sets RENDER) so a forgotten env var can't expose the catch map.
         return not os.environ.get("RENDER")
     if not search:
         return False
@@ -1482,10 +1485,10 @@ app.layout = serve_layout
     State("url", "search"),
 )
 def route_page(pathname, search):
-    """/ = the GotOne Labs home, /sst, /currents, /catches (gated). On the old
+    """/ = the GotOne Labs home, /sst, /currents, /catch-map (gated). On the old
     sst.gotoneapp.com host "/" (and anything unknown) is still the SST map."""
     path = (pathname or "/").rstrip("/") or "/"
-    if path.endswith("/catches"):
+    if path == CATCH_MAP_PATH:
         if not _catch_authorized(search):
             return _catch_restricted_page(attempted=bool(search and "key=" in search))
         return build_catch_page()
@@ -1511,15 +1514,15 @@ app.clientside_callback(
 )
 
 
-# Restricted page: submit the access key -> reload /catches?key=... so the gate
-# re-validates server-side (a wrong key just lands back on the prompt).
+# Restricted page: submit the access key -> reload this page with ?key=... so the
+# gate re-validates server-side (a wrong key just lands back on the prompt).
 app.clientside_callback(
     """
     function(n_clicks, n_submit) {
         var el = document.getElementById("catch-key-input");
         var val = el ? el.value : "";
         if ((n_clicks || n_submit) && val) {
-            window.location.href = "/catches?key=" + encodeURIComponent(val);
+            window.location.href = window.location.pathname + "?key=" + encodeURIComponent(val);
         }
         return "";
     }
@@ -2553,7 +2556,7 @@ app.clientside_callback(
 )
 
 
-# ---- GotOne catch map (route: /catches) ----
+# ---- GotOne catch map (route: /catch-map) ----
 
 
 @app.callback(
