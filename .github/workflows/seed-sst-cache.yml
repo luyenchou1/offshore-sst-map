@@ -4,6 +4,12 @@ name: Seed SST cache
 # fetched here (GitHub runners CAN reach NOAA) and pushed to the live app's
 # /api/cache/upload endpoint. Keeps recent dates served from cache, and (sprint 2)
 # rebuilds the weeks saved before the coverage box and 0.1 F data, a few dozen a run.
+#
+# NOAA also refuses some GitHub runners outright (HTTP 403, or no route to it) from the first request on, while
+# others are fine, and every job gets a new runner. So the work is in .github/actions/seed-sst, and when NOAA
+# refuses a runner the next job tries another one: up to 3 runners per run. A run fails (and GitHub emails) only
+# when the site falls behind NOAA, an upload is refused or the land mask didn't load: weeks NOAA was too busy for
+# are warnings on the run and are tried again 12 hours later (see tools/sync_cache.py).
 on:
   schedule:
     - cron: '0 11 * * *'   # daily ~07:00 ET
@@ -26,26 +32,47 @@ jobs:
   seed:
     runs-on: ubuntu-latest
     timeout-minutes: 55
+    outputs:
+      blocked: ${{ steps.seed.outputs.blocked }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - id: seed
+        uses: ./.github/actions/seed-sst
         with:
-          python-version: '3.12'
-          cache: pip
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-      # The 10 weeks ending on MUR's newest day (ERDDAP time[last]), up to 15 weeks readers asked for that NOAA
-      # couldn't send in time (/api/cache/wanted), then up to 24 weeks the app still has only in the old format
-      # (/api/cache/weeks), 20 s apart; new weeks stop being started after 40 minutes. See CLAUDE.md (SST backfill).
-      - name: Build and upload SST weeks
-        env:
-          CACHE_UPLOAD_TOKEN: ${{ secrets.CACHE_UPLOAD_TOKEN }}
-          DATES: ${{ inputs.dates }}
-          BACKFILL: ${{ inputs.backfill || '24' }}
-        run: |
-          if [ -n "$DATES" ]; then
-            python tools/sync_cache.py --base-url https://sst.gotoneapp.com --dates "$DATES"
-          else
-            python tools/sync_cache.py --base-url https://sst.gotoneapp.com --count 10 --max-wanted 15 \
-              --backfill "$BACKFILL" --backfill-delay 20 --max-minutes 40
-          fi
+          token: ${{ secrets.CACHE_UPLOAD_TOKEN }}
+          dates: ${{ inputs.dates }}
+          backfill: ${{ inputs.backfill || '24' }}
+
+  # Only when NOAA refused the first runner
+  seed-second-runner:
+    needs: seed
+    if: needs.seed.outputs.blocked == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    outputs:
+      blocked: ${{ steps.seed.outputs.blocked }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: seed
+        uses: ./.github/actions/seed-sst
+        with:
+          token: ${{ secrets.CACHE_UPLOAD_TOKEN }}
+          dates: ${{ inputs.dates }}
+          backfill: ${{ inputs.backfill || '24' }}
+
+  # Only when NOAA refused the second one too. The last try: if NOAA refuses this one as well, the site's state
+  # decides whether the run fails.
+  seed-third-runner:
+    needs: seed-second-runner
+    if: needs.seed-second-runner.outputs.blocked == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - id: seed
+        uses: ./.github/actions/seed-sst
+        with:
+          token: ${{ secrets.CACHE_UPLOAD_TOKEN }}
+          dates: ${{ inputs.dates }}
+          backfill: ${{ inputs.backfill || '24' }}
+          last_try: "true"

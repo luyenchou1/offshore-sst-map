@@ -14,8 +14,19 @@ What it seeds, in this order, within --max-minutes:
      whole degrees; GET /api/cache/weeks "old_only"), newest first, --backfill-delay seconds apart. The server's index
      is the state, so a run that stops (time cap, NOAA 503s, a crash) simply resumes on the next run.
 Only complete MUR weeks are uploaded (never OISST, never a week with a day missing because NOAA was busy). Days are
-fetched once per run (weeks ending on consecutive days share six days). A backfill week that fails (NOAA busy) is
-tried once more after a pause, then left for the next run; backfill failures don't fail the run.
+fetched once per run (weeks ending on consecutive days share six days). A week NOAA was too busy for is tried once
+more after a pause (the days that did arrive are kept), then left for the next run.
+
+When the run fails (exit 1, which is what GitHub emails about): when the site falls behind, not when NOAA has a bad
+minute. The seeder runs twice a day, so a week skipped now is tried again in 12 hours; the run fails only when the
+site's newest week ends STALE_DAYS or more before NOAA's newest day (STALE_DAYS_UNKNOWN before today when that
+lookup failed), when an upload is refused, or when the land mask didn't load. Skipped weeks are warnings
+(GitHub annotations on the run). With --dates, --out or --dry-run every week asked for counts, as before.
+
+A runner NOAA refuses: NOAA's firewall answers some GitHub runners' addresses HTTP 403 (or they have no route to
+it) from the first request on, while other runners are fine (Oct 17 to Nov 8, 2026: 15 of 45 runs). When the
+newest-day lookup fails that way, nothing would come from this machine: with --blocked-exit N the script exits N at
+once (the workflow then tries a new runner), without it the weeks are skipped and the site's state decides the exit.
 
 Usage (from repo root, with the project venv):
   CACHE_UPLOAD_TOKEN=secret python tools/sync_cache.py --base-url https://sst.gotoneapp.com
@@ -45,13 +56,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # pre-warm thread at import and, in some branches, loads extra data).
 from data import geo, sstgrid  # noqa: E402
 from data.cache import week_name  # noqa: E402
-from data.erddap import SSTUnavailable, get_sst_multiday, latest_mur_date  # noqa: E402
+from data.erddap import (SSTUnavailable, get_sst_multiday, latest_mur_date,  # noqa: E402
+                         latest_mur_failure)
 
 WEEK_BUDGET_S = 150    # a seed run can wait for NOAA; readers get ~22 s
 LEVEL = 9              # gzip level for the week's grid: 588 KB vs 641 KB at 6 for the coverage box, ~3.6 s
 DAY_CACHE_MAX = 40     # days kept per run (~2.8 MB each for the coverage box)
-RETRY_PAUSE_S = 30     # a backfill week NOAA was too busy for is tried once more after this
+RETRY_PAUSE_S = 30     # a week NOAA was too busy for is tried once more after this
+REFUSED = ("blocked", "unreachable")  # newest-day lookup failures that mean NOAA won't talk to this machine
+STALE_DAYS = 2         # the run fails when the site's newest week ends this many days before NOAA's newest day...
+STALE_DAYS_UNKNOWN = 4  # ...or this many before today when NOAA's newest day is unknown (MUR runs 1 to 3 days behind)
 sleep = time.sleep     # tests replace it (rate limiting is checked, not waited for)
+today = date.today     # tests replace it
 
 
 class DayCache(OrderedDict):
@@ -179,22 +195,79 @@ def plan(args, cfg, newest):
     return out
 
 
+def note(level, msg):
+    """A warning or error that shows on the GitHub run's summary page (an annotation), or a plain line elsewhere."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::{level} title=Seed SST cache::{msg}", flush=True)
+    else:
+        print(f"{level.upper()}: {msg}", flush=True)
+
+
+def site_lag(args, latest):
+    """(newest week on the site or None, days behind, limit, what it's measured against), or None when the site's
+    index can't be read. Weeks Render fetched itself count too: what matters is what readers get."""
+    js = _get_json(args.base_url, "/api/cache/weeks", args.token, "site index")
+    if js is None:
+        return None
+    weeks = _dates(js.get("weeks"))
+    newest = max(weeks) if weeks else None
+    ref, limit, label = ((latest, STALE_DAYS, f"NOAA's newest day ({latest})") if latest else
+                         (today(), STALE_DAYS_UNKNOWN, f"today ({today()}; NOAA's newest day is unknown)"))
+    days = (ref - newest).days if newest else None
+    return newest, days, limit, label
+
+
+def verdict(args, latest, failed, upload_failed, refused) -> int:
+    """The exit code (see the module doc: fail when the site falls behind, not when NOAA has a bad minute)."""
+    if args.dates or args.out or args.dry_run:          # by hand: every week asked for counts
+        return 1 if (failed or upload_failed or refused) else 0
+    if upload_failed:
+        note("error", f"{upload_failed} weeks weren't accepted by {args.base_url} (see 'UPLOAD FAILED' above)")
+        return 1
+    lag = site_lag(args, latest)
+    if lag is None:                                    # can't tell how current the site is: every failure counts
+        return 1 if (failed or refused) else 0
+    newest, days, limit, label = lag
+    if newest is None or days >= limit:
+        note("error", f"The site is falling behind: its newest week ends {newest or '(none saved)'}, "
+                      f"{days if newest else '?'} days before {label}. Seeding has failed for a while; "
+                      f"see the runs' warnings.")
+        return 1
+    print(f"site: newest week ends {newest}, {days} days before {label}: current enough", flush=True)
+    if refused:
+        note("warning", f"NOAA refused this runner ({refused}), so nothing was seeded; the site is current "
+                        f"(newest week ends {newest}) and the next run tries again.")
+    elif failed:
+        note("warning", f"{failed} weeks skipped because NOAA was busy; the site is current (newest week ends "
+                        f"{newest}) and the next run tries them again.")
+    return 0
+
+
 def seed(args, cfg) -> int:
     t_start = time.monotonic()
+    latest = latest_mur_date(cfg, max_wait=20.0)
+    refused = None if latest else latest_mur_failure(cfg)
+    refused = refused if refused in REFUSED else None
     if args.dates:
         newest = None
     else:
-        latest = latest_mur_date(cfg, max_wait=20.0)
-        newest = latest or (date.today() - timedelta(days=args.start_back))
+        newest = latest or (today() - timedelta(days=args.start_back))
         print(f"newest MUR day: {latest or 'unknown'}; seeding from {newest}", flush=True)
-    todo = plan(args, cfg, newest)
+    if refused:                                         # every request from here would fail the same way
+        print(f"NOAA refuses this machine ({refused}): nothing can be fetched from here", flush=True)
+        if args.blocked_exit:
+            print(f"exit {args.blocked_exit}: try again from another machine", flush=True)
+            return args.blocked_exit
+        todo = []
+    else:
+        todo = plan(args, cfg, newest)
     if todo and not _land_mask_ready():               # never upload a week whose land isn't masked
         print("ERROR: the Natural Earth land mask didn't load; nothing seeded", file=sys.stderr, flush=True)
         return 1
     dest = args.out or args.base_url
     print(f"seeding {len(todo)} weeks -> {dest}", flush=True)
     day_cache = DayCache()
-    ok = fail = bf_fail = 0
+    ok = fail = bf_fail = up_fail = 0
     left = []
     prev_kind = None
     for k, (ed, kind) in enumerate(todo):
@@ -205,7 +278,7 @@ def seed(args, cfg) -> int:
             sleep(args.backfill_delay)                     # be gentle with NOAA between old weeks
         prev_kind = kind
         fname = week_name(ed)
-        tries = 2 if kind == "backfill" else 1
+        tries = 2                                          # NOAA's 503 bursts pass in a minute or so
         for attempt in range(tries):
             try:
                 t = time.monotonic()
@@ -230,12 +303,12 @@ def seed(args, cfg) -> int:
                         ok += 1
                     else:
                         print(f"  UPLOAD FAILED {fname}: {info}", file=sys.stderr, flush=True)
-                        fail += 1
+                        up_fail += 1
                     sleep(args.upload_delay)
                 break
             except Exception as e:  # noqa: BLE001 — report and continue to the next week
                 busy = isinstance(e, SSTUnavailable) and e.reason in ("busy", "network")
-                if attempt + 1 < tries and busy:
+                if attempt + 1 < tries and busy and time.monotonic() - t_start < args.max_minutes * 60:
                     print(f"  {fname}: NOAA {e.reason}; trying again in {RETRY_PAUSE_S}s", flush=True)
                     sleep(RETRY_PAUSE_S)
                     continue
@@ -247,9 +320,10 @@ def seed(args, cfg) -> int:
     if left:
         print(f"time cap ({args.max_minutes} min) reached; {len(left)} weeks left for the next run "
               f"({sum(1 for _, kd in left if kd == 'backfill')} backfill)", flush=True)
-    print(f"done: {ok} ok, {fail} failed, {bf_fail} backfill failed (retried next run), "
-          f"{time.monotonic() - t_start:.0f}s")
-    return 0 if fail == 0 else 1
+    print(f"done: {ok} ok, {fail} failed, {bf_fail} backfill failed (retried next run)"
+          + (f", {up_fail} not accepted by the site" if up_fail else "")
+          + f", {time.monotonic() - t_start:.0f}s", flush=True)
+    return verdict(args, latest, fail, up_fail, refused)
 
 
 def main(argv=None) -> int:
@@ -274,6 +348,9 @@ def main(argv=None) -> int:
     ap.add_argument("--dates", default="", help="Comma-separated end dates to seed instead")
     ap.add_argument("--config", default="config.json")
     ap.add_argument("--level", type=int, default=LEVEL, help=f"gzip level of the week's grid (default {LEVEL})")
+    ap.add_argument("--blocked-exit", type=int, default=0,
+                    help="Exit with this code at once when NOAA refuses this machine (HTTP 403 or no route on the "
+                         "newest-day lookup), so a workflow can try another runner (default 0: off)")
     ap.add_argument("--dry-run", action="store_true", help="Build but do not upload")
     ap.add_argument("--out", default="", help="Write the weekly files under DIR/sst/weeks instead of uploading")
     ap.add_argument(

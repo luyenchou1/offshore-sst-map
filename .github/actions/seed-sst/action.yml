@@ -1,0 +1,64 @@
+name: Seed SST weeks
+description: >-
+  Build SST weeks from NOAA ERDDAP and upload them to the live app (tools/sync_cache.py). Used by
+  .github/workflows/seed-sst-cache.yml once per runner it tries.
+inputs:
+  token:
+    description: CACHE_UPLOAD_TOKEN (the live app's upload secret)
+    required: true
+  dates:
+    description: Only these end dates (comma-separated, YYYY-MM-DD) instead of the usual run
+    default: ""
+  backfill:
+    description: Old-format weeks to rebuild this run (0 = none)
+    default: "24"
+  last_try:
+    description: >-
+      "true" on the last runner the workflow tries: if NOAA refuses it too, the weeks are skipped and the
+      site's state decides the result (instead of handing over to another runner)
+    default: "false"
+outputs:
+  blocked:
+    description: '"true" when NOAA refused this runner, so the workflow should try another one'
+    value: ${{ steps.run.outputs.blocked }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+        cache: pip
+    - name: Install dependencies
+      shell: bash
+      run: pip install -r requirements.txt
+    # The 10 weeks ending on MUR's newest day (ERDDAP time[last]), up to 15 weeks readers asked for that NOAA
+    # couldn't send in time (/api/cache/wanted), then up to 24 weeks the app still has only in the old format
+    # (/api/cache/weeks), 20 s apart; new weeks stop being started after 40 minutes. See CLAUDE.md (SST backfill).
+    # Exit 3 (--blocked-exit): NOAA refuses this runner; reported as the "blocked" output, not as a failure.
+    - id: run
+      name: Build and upload SST weeks
+      shell: bash
+      env:
+        CACHE_UPLOAD_TOKEN: ${{ inputs.token }}
+        DATES: ${{ inputs.dates }}
+        BACKFILL: ${{ inputs.backfill }}
+        LAST_TRY: ${{ inputs.last_try }}
+      run: |
+        blocked_exit=3
+        if [ "$LAST_TRY" = "true" ]; then blocked_exit=0; fi
+        set +e
+        if [ -n "$DATES" ]; then
+          python tools/sync_cache.py --base-url https://sst.gotoneapp.com --dates "$DATES" \
+            --blocked-exit "$blocked_exit"
+        else
+          python tools/sync_cache.py --base-url https://sst.gotoneapp.com --count 10 --max-wanted 15 \
+            --backfill "$BACKFILL" --backfill-delay 20 --max-minutes 40 --blocked-exit "$blocked_exit"
+        fi
+        code=$?
+        set -e
+        if [ "$code" = 3 ] && [ "$blocked_exit" = 3 ]; then
+          echo "blocked=true" >> "$GITHUB_OUTPUT"
+          echo "::notice title=Seed SST cache::NOAA refused this runner; the next job tries another one."
+          exit 0
+        fi
+        exit "$code"

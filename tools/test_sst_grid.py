@@ -314,19 +314,32 @@ class Resp:
 class World:
     """NOAA (griddap) and the live app (/api/cache/*) behind one requests.get / requests.post."""
 
-    def __init__(self, old_only=(), wanted=(), busy=None):
+    def __init__(self, old_only=(), wanted=(), busy=None, weekly=(), refuse=False, lookup_status=200,
+                 upload_status=200):
         self.old_only = [str(d) for d in old_only]
-        self.weekly = []
+        self.weekly = [str(d) for d in weekly]               # weeks the site already has
         self.wanted = [str(d) for d in wanted]
         self.uploads = []
         self.days_asked = []
         self.busy = busy or (lambda day, n: False)            # (day, nth request for it) -> 503?
+        self.refuse = refuse                                  # NOAA answers this runner 403, every request
+        self.refused = 0
+        self.lookup_status = lookup_status                    # the time[last] lookup's answer
+        self.upload_status = upload_status
+        self.today = LATEST + timedelta(days=1)
+        self.out = ""
         self.count = {}
         self.lock = threading.Lock()
 
     def get(self, url, headers=None, timeout=None, stream=False, **kw):
         if "/griddap/" in url:
+            if self.refuse:
+                with self.lock:
+                    self.refused += 1
+                return Resp(403, REFUSAL_PAGE)
             if ".csv?time" in url:
+                if self.lookup_status != 200:
+                    return Resp(self.lookup_status, 'Error { code=503; message="Service Unavailable"; }')
                 return Resp(200, f"time\nUTC\n{LATEST}T09:00:00Z\n")
             day = _DATE_RE.search(url).group(1)
             with self.lock:
@@ -345,6 +358,8 @@ class World:
 
     def post(self, url, data=None, headers=None, timeout=None, **kw):
         assert url.endswith("/api/cache/upload") and headers["X-Upload-Token"] == "tok"
+        if self.upload_status != 200:
+            return Resp(self.upload_status, js={"error": "unauthorized"})
         fname = headers["X-Cache-Filename"]
         entry = json.loads(gzip.decompress(data))
         assert sstgrid.is_grid_entry(entry) and fname.endswith("_week.json.gz")
@@ -360,19 +375,33 @@ class World:
         return Resp(200, js={"ok": True, "file": fname})
 
 
+REFUSAL_PAGE = ("<html><head><title>403 Forbidden</title><style>body{color:red}</style></head>"
+                "<body><h1>Access denied</h1><p>Your address is on the block list.</p></body></html>")
+
+
 def run_seeder(world, *argv):
+    """(exit code, sleeps); what it printed is in world.out."""
+    import contextlib
+    import io
     import tools.sync_cache as sc
     slept = []
     requests.get, requests.post = world.get, world.post
     sc.sleep = slept.append
+    sc.today = lambda: world.today
     sc._land_mask_ready = lambda: True                    # the land mask is stubbed (no download)
     erddap._reset_latest_cache()
     outbound.reset_all()
+    buf = io.StringIO()
+    gha = os.environ.pop("GITHUB_ACTIONS", None)
     try:
-        code = sc.main(["--token", "tok", "--base-url", "https://live.test", "--level", "1",
-                        "--upload-delay", "2", *argv])
+        with contextlib.redirect_stdout(buf):
+            code = sc.main(["--token", "tok", "--base-url", "https://live.test", "--level", "1",
+                            "--upload-delay", "2", *argv])
     finally:
         requests.get, requests.post = _real_get, _real_post
+        if gha is not None:
+            os.environ["GITHUB_ACTIONS"] = gha
+        world.out = buf.getvalue()
     return code, slept
 
 
@@ -413,12 +442,93 @@ def test_seeder_tolerates_503s_and_resumes():
         world.busy = lambda day, n: False
         code, _ = run_seeder(world, "--count", "0", "--backfill", "2", "--no-wanted")
         assert code == 0 and world.old_only == []
-        # a recent week NOAA refuses does fail the run (the page's default week matters)
+        # a recent week NOAA keeps refusing fails the run when the site has nothing newer (the page's default week)
         world = World(busy=lambda day, n: day == "2026-10-15")
         code, _ = run_seeder(world, "--count", "1", "--no-wanted")
-        assert code == 1 and world.uploads == []
+        assert code == 1 and world.uploads == [] and "falling behind" in world.out
     finally:
         erddap.RETRY_BACKOFF = (1.0, 2.5)
+
+
+def test_seeder_retries_a_busy_recent_week():
+    import tools.sync_cache as sc
+    erddap.RETRY_BACKOFF = (0.01, 0.02)
+    try:
+        # NOAA 503s one day of the newest week through the week's own retries (3 tries), then answers: the week is
+        # tried again after a pause (the six days that came are kept, not asked again) and goes up
+        world = World(busy=lambda day, n: day == "2026-10-15" and n <= 3)
+        code, slept = run_seeder(world, "--count", "2", "--no-wanted")
+        assert code == 0 and sorted(world.uploads) == ["2026-10-14", "2026-10-15"], world.uploads
+        assert slept.count(sc.RETRY_PAUSE_S) == 1
+        assert world.days_asked.count("2026-10-15") == 4
+        assert all(world.days_asked.count(d) == 1 for d in set(world.days_asked) - {"2026-10-15"})
+        assert "WARNING" not in world.out
+    finally:
+        erddap.RETRY_BACKOFF = (1.0, 2.5)
+
+
+def test_seeder_fails_only_when_the_site_falls_behind():
+    erddap.RETRY_BACKOFF = (0.01, 0.02)
+    try:
+        never = lambda day, n: day == "2026-10-15"       # noqa: E731 - the newest day never comes today
+        # NOAA's newest week fails, but the site has the week before: a warning, not a failure (the next run retries)
+        world = World(busy=never, weekly=["2026-10-14"])
+        code, _ = run_seeder(world, "--count", "1", "--no-wanted")
+        assert code == 0 and world.uploads == [], world.out
+        assert "WARNING: 1 weeks skipped because NOAA was busy" in world.out and "2026-10-14" in world.out
+        # two days behind NOAA's newest day: the run fails (that's the email)
+        world = World(busy=never, weekly=["2026-10-13"])
+        code, _ = run_seeder(world, "--count", "1", "--no-wanted")
+        assert code == 1 and "ERROR: The site is falling behind" in world.out, world.out
+        # --dates (by hand): every week asked for counts, as before
+        world = World(busy=never, weekly=["2026-10-14"])
+        code, _ = run_seeder(world, "--dates", "2026-10-15")
+        assert code == 1
+        # an upload the site refuses fails the run even when the site is current (a token or server problem)
+        world = World(weekly=["2026-10-15"], upload_status=401)
+        code, _ = run_seeder(world, "--count", "1", "--no-wanted")
+        assert code == 1 and "weren't accepted" in world.out
+        # NOAA's newest day unknown (a 503 on the lookup): seeds from yesterday, judged against today
+        world = World(lookup_status=503)
+        world.today = LATEST + timedelta(days=1)
+        code, _ = run_seeder(world, "--count", "1", "--no-wanted")
+        assert code == 0 and world.uploads == ["2026-10-15"] and "newest MUR day: unknown" in world.out
+    finally:
+        erddap.RETRY_BACKOFF = (1.0, 2.5)
+
+
+def test_seeder_on_a_runner_noaa_refuses():
+    erddap.RETRY_BACKOFF = (0.01, 0.02)
+    try:
+        _seeder_on_a_runner_noaa_refuses()
+    finally:
+        erddap.RETRY_BACKOFF = (1.0, 2.5)
+
+
+def _seeder_on_a_runner_noaa_refuses():
+    import tools.sync_cache as sc
+    # NOAA answers 403 from the first request: with --blocked-exit the script stops after that one request
+    world = World(refuse=True, weekly=["2026-10-14"])
+    code, _ = run_seeder(world, "--count", "10", "--backfill", "5", "--blocked-exit", "3")
+    assert code == 3 and world.refused == 1 and world.uploads == [] and world.days_asked == [], world.out
+    assert "NOAA refuses this machine (blocked)" in world.out
+    # what NOAA said is in the error (the gist of its page, not its markup)
+    e = erddap._classify(403, REFUSAL_PAGE)
+    assert e.kind == erddap.BLOCKED and "403 Forbidden Access denied Your address is on the block list." in e.detail
+    assert "color" not in e.detail and "<" not in e.detail
+    assert erddap._classify(403, "").detail == "HTTP 403"
+    # the last runner (no --blocked-exit): no weeks are tried; the site's state decides (unknown newest day: vs today)
+    world = World(refuse=True, weekly=[str(LATEST - timedelta(days=1))])
+    world.today = LATEST + timedelta(days=1)                # the site's newest week is 2 days old: fine
+    code, _ = run_seeder(world, "--count", "10", "--no-wanted")
+    assert code == 0 and world.refused == 1 and "WARNING: NOAA refused this runner" in world.out, world.out
+    world.today = LATEST + timedelta(days=1 + sc.STALE_DAYS_UNKNOWN)
+    code, _ = run_seeder(world, "--count", "10", "--no-wanted")
+    assert code == 1 and "falling behind" in world.out
+    # a busy lookup (503) isn't a refusal: the run goes ahead
+    world = World(lookup_status=503)
+    code, _ = run_seeder(world, "--count", "1", "--no-wanted", "--blocked-exit", "3")
+    assert code == 0 and world.uploads == ["2026-10-15"]
 
 
 def test_seeder_time_cap_and_local_out():

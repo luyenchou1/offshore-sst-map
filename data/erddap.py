@@ -20,6 +20,7 @@ import io
 import logging
 import os
 import random
+import re
 import tempfile
 import threading
 import time
@@ -122,12 +123,20 @@ def aoi_bbox(config: Dict) -> Tuple[float, float, float, float]:
 
 # ---------------- HTTP ----------------
 
+def _gist(body: str, n: int = 160) -> str:
+    """The words of an error page (scripts, styles and tags dropped, whitespace collapsed), cut to n characters."""
+    text = re.sub(r"(?is)<(script|style)\b.*?</\1\s*>", " ", body or "")
+    text = re.sub(r"<[^>]*>", " ", text)
+    return " ".join(text.split())[:n]
+
+
 def _classify(status: int, body: str) -> FetchError:
     b = (body or "").lower()
     if status in (429, 500, 502, 503, 504):
         return FetchError(BUSY, f"HTTP {status}", status)
-    if status in (401, 403):
-        return FetchError(BLOCKED, f"HTTP {status}", status)
+    if status in (401, 403):  # what NOAA says when it refuses us (an IP block list, a WAF page) is worth logging
+        gist = _gist(body)
+        return FetchError(BLOCKED, f"HTTP {status}" + (f" ({gist})" if gist else ""), status)
     if status in (400, 404):
         if "unknown datasetid" in b:
             return FetchError(DEAD, f"HTTP {status} unknown dataset", status)
@@ -259,10 +268,11 @@ def _refresh_latest(src, key, ev, wait_s=4.0):
         except FetchError as e:
             logger.warning("ERDDAP time[last] lookup failed for %s: %s", src["dataset_id"], e)
             with _latest_lock:
-                _latest[key] = {"checked": time.monotonic(), "date": None, "good": good_before}
+                _latest[key] = {"checked": time.monotonic(), "date": None, "good": good_before,
+                                "error": e.kind}
             return good_before
         with _latest_lock:
-            _latest[key] = {"checked": time.monotonic(), "date": d, "good": d}
+            _latest[key] = {"checked": time.monotonic(), "date": d, "good": d, "error": None}
         return d
     finally:
         _finish_latest(key, ev)
@@ -273,6 +283,15 @@ def latest_mur_date(config: Optional[Dict] = None, block: bool = True,
     """The newest MUR day NOAA has (cached for an hour), or None if never learned."""
     mur = sources(config)["mur"]
     return latest_time(mur[0], deadline=deadline, max_wait=max_wait, block=block)
+
+
+def latest_mur_failure(config: Optional[Dict] = None) -> Optional[str]:
+    """How the last newest-day lookup failed (a FetchError kind: blocked, unreachable, busy, ...), or None if it
+    worked or hasn't run. The seeder uses it to tell a runner NOAA refuses from a busy NOAA."""
+    src = sources(config)["mur"][0]
+    with _latest_lock:
+        hit = _latest.get((src["server"], src["dataset_id"]))
+    return hit.get("error") if hit else None
 
 
 def _reset_latest_cache():
